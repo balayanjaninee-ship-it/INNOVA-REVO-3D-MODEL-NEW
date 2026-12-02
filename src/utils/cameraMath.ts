@@ -1,8 +1,11 @@
 import type {
   CameraPose,
   CameraPresetId,
-  QuadPaneId,
+  CameraViewId,
+  LayoutMode,
+  MarkSide,
   QuadViewportRect,
+  Vec3Tuple,
 } from '../types/viewer';
 
 export const VEHICLE_LENGTH = 4.74;
@@ -10,13 +13,13 @@ export const VEHICLE_WIDTH = 1.84;
 export const VEHICLE_HEIGHT = 1.80;
 export const VEHICLE_CENTER_Y = 0.88;
 
-export const MIN_EXTERIOR_DISTANCE = 1.25;
-export const MAX_EXTERIOR_DISTANCE = 19.0;
+export const MIN_EXTERIOR_DISTANCE = 2.4;
+export const MAX_EXTERIOR_DISTANCE = 16.0;
 export const MIN_INTERIOR_DISTANCE = 0.32;
 export const MAX_INTERIOR_DISTANCE = 4.5;
 
 export interface QuadPaneMeta {
-  id: QuadPaneId;
+  id: Exclude<CameraViewId, 'top'>;
   label: string;
   row: 0 | 1;
   col: 0 | 1;
@@ -41,6 +44,43 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 /**
+ * Infers which of the 4 inspection elevations receives a mark clicked in 3D space.
+ * In Single View, marks strictly route to the active elevation (except Top falls back to normal).
+ */
+export function inferMarkSideFromHit(
+  worldPos: Vec3Tuple,
+  normal: Vec3Tuple,
+  layoutMode: LayoutMode,
+  activeSingleView: CameraViewId,
+): MarkSide {
+  if (layoutMode === 'single' && activeSingleView !== 'top') {
+    return activeSingleView;
+  }
+  const absX = Math.abs(normal.x);
+  const absZ = Math.abs(normal.z);
+  if (absX >= absZ && absX > 0.2) {
+    return normal.x >= 0 ? 'left' : 'right';
+  }
+  if (absZ > 0.2) {
+    return normal.z >= 0 ? 'front' : 'rear';
+  }
+  if (Math.abs(worldPos.z) > 1.35) {
+    return worldPos.z >= 0 ? 'front' : 'rear';
+  }
+  return worldPos.x >= 0 ? 'left' : 'right';
+}
+
+/**
+ * Converts OpenGL NDC (-1..1) into normalized top-left quadrant coordinates (0..1).
+ */
+export function ndcToQuadPercent(ndcX: number, ndcY: number): { quadX: number; quadY: number } {
+  return {
+    quadX: clamp((ndcX + 1) * 0.5, 0.02, 0.98),
+    quadY: clamp((1 - ndcY) * 0.5, 0.02, 0.98),
+  };
+}
+
+/**
  * Frame-rate independent exponential damping.
  */
 export function dampValue(
@@ -55,7 +95,55 @@ export function dampValue(
 }
 
 /**
- * Computes camera distance required to fit a bounding sphere or box projection
+ * Computes normalized 0..359 degree heading azimuth around the vehicle from a camera offset.
+ */
+export function computeAzimuthDegrees(dx: number, dz: number): number {
+  const rawDeg = (Math.atan2(dx, dz) * 180) / Math.PI;
+  return ((Math.round(rawDeg) % 360) + 360) % 360;
+}
+
+/**
+ * Computes orthographic camera frustum half-extents for a given viewport size,
+ * ensuring the required world width/height fits without clipping.
+ */
+export function computeOrthoFrustum(
+  viewportW: number,
+  viewportH: number,
+  reqW: number,
+  reqH: number,
+  zoom: number,
+  panX: number,
+  panY: number,
+): {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  viewW: number;
+  viewH: number;
+} {
+  const safeAspect = Math.max(viewportW / Math.max(viewportH, 1), 0.2);
+  let viewH = reqH;
+  let viewW = viewH * safeAspect;
+  if (viewW < reqW) {
+    viewW = reqW;
+    viewH = viewW / safeAspect;
+  }
+  const safeZoom = Math.max(zoom, 0.25);
+  const halfH = (viewH * 0.5) / safeZoom;
+  const halfW = (viewW * 0.5) / safeZoom;
+  return {
+    left: -halfW + panX,
+    right: halfW + panX,
+    top: halfH + panY,
+    bottom: -halfH + panY,
+    viewW,
+    viewH,
+  };
+}
+
+/**
+ * Computes camera distance required to fit a bounding box projection
  * cleanly inside a viewport of the given FOV and aspect ratio without clipping.
  */
 export function computeFitDistance(
@@ -77,12 +165,12 @@ export function computeFitDistance(
 }
 
 /**
- * Computes pixel rectangles (both CSS top-left and WebGL bottom-left) for the 4-view quad.
+ * Computes pixel rectangles (both CSS top-left and WebGL bottom-left) for the full-bleed 4-view quad.
  */
 export function computeQuadViewports(
   canvasWidth: number,
   canvasHeight: number,
-  topInset = 52,
+  topInset = 0,
   bottomInset = 0,
 ): QuadViewportRect[] {
   const safeW = Math.max(1, Math.floor(canvasWidth));
@@ -102,7 +190,6 @@ export function computeQuadViewports(
     const cssTop = pane.row === 0 ? clampedTop : clampedTop + topH;
     const height = pane.row === 0 ? topH : bottomH;
     const glX = cssLeft;
-    // WebGL origin is bottom-left; cssTop + height is the bottom edge in CSS space.
     const glY = safeH - (cssTop + height);
 
     return {
@@ -126,7 +213,7 @@ export function hitTestQuadPane(
   x: number,
   y: number,
   rects: readonly QuadViewportRect[],
-): QuadPaneId | null {
+): Exclude<CameraViewId, 'top'> | null {
   for (const r of rects) {
     if (
       x >= r.cssLeft &&
@@ -141,8 +228,7 @@ export function hitTestQuadPane(
 }
 
 /**
- * Computes calibrated camera poses for all 4 orthographic-like elevations,
- * hero 3/4 view, top view, and interior cabin inspection viewpoints.
+ * Computes calibrated camera poses for hero 360° perspective view and interior cabin viewpoints.
  *
  * Coordinate system:
  * +Z = Front nose, -Z = Rear tailgate, +Y = Up, +X = Vehicle Left (Driver LHD), -X = Vehicle Right
@@ -150,18 +236,13 @@ export function hitTestQuadPane(
 export function getCameraPresetPose(
   preset: CameraPresetId,
   aspect: number,
-  isQuadPane = false,
 ): CameraPose {
   const safeAspect = Math.max(aspect, 0.4);
-  const isNarrowQuad = isQuadPane && safeAspect < 0.85;
-  const pad = isQuadPane ? (isNarrowQuad ? 1.24 : 1.36) : 1.32;
-  const quadFov = isNarrowQuad ? 42 : 26;
 
   switch (preset) {
     case 'right': {
-      // Camera on -X looking toward +X: nose (+Z) points RIGHT on screen
-      const fov = isQuadPane ? quadFov : 32;
-      const dist = computeFitDistance(VEHICLE_LENGTH, VEHICLE_HEIGHT * 1.12, fov, safeAspect, pad);
+      const fov = 32;
+      const dist = computeFitDistance(VEHICLE_LENGTH, VEHICLE_HEIGHT * 1.12, fov, safeAspect, 1.32);
       return {
         position: { x: -dist, y: 0.94, z: 0 },
         target: { x: 0, y: 0.86, z: 0 },
@@ -171,9 +252,8 @@ export function getCameraPresetPose(
       };
     }
     case 'left': {
-      // Camera on +X looking toward -X: nose (+Z) points LEFT on screen
-      const fov = isQuadPane ? quadFov : 32;
-      const dist = computeFitDistance(VEHICLE_LENGTH, VEHICLE_HEIGHT * 1.12, fov, safeAspect, pad);
+      const fov = 32;
+      const dist = computeFitDistance(VEHICLE_LENGTH, VEHICLE_HEIGHT * 1.12, fov, safeAspect, 1.32);
       return {
         position: { x: dist, y: 0.94, z: 0 },
         target: { x: 0, y: 0.86, z: 0 },
@@ -183,9 +263,8 @@ export function getCameraPresetPose(
       };
     }
     case 'front': {
-      // Camera on +Z looking toward -Z: shows front grille, headlights, hood
-      const fov = isQuadPane ? quadFov : 32;
-      const dist = computeFitDistance(VEHICLE_WIDTH * 1.55, VEHICLE_HEIGHT * 1.18, fov, safeAspect, pad) + VEHICLE_LENGTH * 0.36;
+      const fov = 32;
+      const dist = computeFitDistance(VEHICLE_WIDTH * 1.55, VEHICLE_HEIGHT * 1.18, fov, safeAspect, 1.32) + VEHICLE_LENGTH * 0.36;
       return {
         position: { x: 0, y: 0.96, z: dist },
         target: { x: 0, y: 0.86, z: 0.35 },
@@ -195,9 +274,8 @@ export function getCameraPresetPose(
       };
     }
     case 'rear': {
-      // Camera on -Z looking toward +Z: shows tailgate, lamps, underbody axle & exhaust
-      const fov = isQuadPane ? quadFov : 32;
-      const dist = computeFitDistance(VEHICLE_WIDTH * 1.55, VEHICLE_HEIGHT * 1.18, fov, safeAspect, pad) + VEHICLE_LENGTH * 0.36;
+      const fov = 32;
+      const dist = computeFitDistance(VEHICLE_WIDTH * 1.55, VEHICLE_HEIGHT * 1.18, fov, safeAspect, 1.32) + VEHICLE_LENGTH * 0.36;
       return {
         position: { x: 0, y: 0.96, z: -dist },
         target: { x: 0, y: 0.86, z: -0.35 },
@@ -218,7 +296,6 @@ export function getCameraPresetPose(
       };
     }
     case 'cockpit': {
-      // Inside cabin at driver eye-point clear of seat backrest, viewing LHD wheel, Optitron gauges & infotainment
       return {
         position: { x: 0.34, y: 1.24, z: 0.08 },
         target: { x: 0.22, y: 1.03, z: 0.92 },
@@ -228,7 +305,6 @@ export function getCameraPresetPose(
       };
     }
     case 'dashboard': {
-      // Centered cabin perspective showcasing full dual-tier dash, 8" infotainment & gear console
       return {
         position: { x: -0.06, y: 1.28, z: -0.42 },
         target: { x: 0.02, y: 1.03, z: 0.94 },
@@ -238,7 +314,6 @@ export function getCameraPresetPose(
       };
     }
     case 'secondRow': {
-      // Looking rearward from front cabin toward 2nd-row captain seats & 3rd-row bench
       return {
         position: { x: 0.16, y: 1.34, z: 0.45 },
         target: { x: 0, y: 1.02, z: -1.12 },
@@ -248,7 +323,6 @@ export function getCameraPresetPose(
       };
     }
     case 'fullCabin': {
-      // Open-door elevated cutaway angle peering cleanly across the open cabin interior
       const dist = computeFitDistance(3.0, 1.5, 42, safeAspect, 1.15);
       return {
         position: { x: dist * 0.72, y: 1.72, z: dist * 0.48 },
@@ -260,44 +334,19 @@ export function getCameraPresetPose(
     }
     case 'hero':
     default: {
-      // Classic automotive 3/4 front-left hero angle matching user photo references
       const fov = 34;
-      const dist = computeFitDistance(VEHICLE_LENGTH * 0.88, VEHICLE_HEIGHT * 1.15, fov, safeAspect, 1.34);
+      const dist = computeFitDistance(VEHICLE_LENGTH * 0.9, VEHICLE_HEIGHT * 1.18, fov, safeAspect, 1.46);
       return {
         position: {
           x: dist * 0.68,
-          y: 1.56,
+          y: 1.48,
           z: dist * 0.73,
         },
-        target: { x: 0, y: 0.84, z: 0.08 },
+        target: { x: 0, y: 0.85, z: 0.02 },
         fov,
         minDistance: MIN_EXTERIOR_DISTANCE,
         maxDistance: MAX_EXTERIOR_DISTANCE,
       };
     }
   }
-}
-
-/**
- * Logarithmic mapping between intuitive UI zoom percent [25..300] and camera distance.
- * 100% = baseline distance, higher % = closer zoom (including deep interior close-ups).
- */
-export function zoomPercentToDistance(
-  zoomPercent: number,
-  baseDistance: number,
-  minDistance: number,
-  maxDistance: number,
-): number {
-  const clampedZoom = clamp(zoomPercent, 25, 500);
-  const raw = baseDistance * (100 / clampedZoom);
-  return clamp(raw, minDistance, maxDistance);
-}
-
-export function distanceToZoomPercent(
-  distance: number,
-  baseDistance: number,
-): number {
-  const safeDist = Math.max(0.15, distance);
-  const pct = Math.round((baseDistance / safeDist) * 100);
-  return clamp(pct, 25, 500);
 }

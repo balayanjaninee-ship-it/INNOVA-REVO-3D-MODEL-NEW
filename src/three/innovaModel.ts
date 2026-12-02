@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import { PAINT_FINISHES, type PaintId } from '../types/viewer';
+import {
+  PAINT_FINISHES,
+  type InteractivePartId,
+  type PaintId,
+  type RenderStyle,
+} from '../types/viewer';
 import {
   INNOVA_DIMS,
   aPillarPointAtZ,
@@ -33,10 +38,15 @@ import type { InnovaTextureSet } from './textures';
 
 export interface InnovaModelController {
   root: THREE.Group;
+  interactiveTargets: THREE.Object3D[];
   setPaint: (paintId: PaintId) => void;
   setLiveryVisible: (visible: boolean) => void;
   setLightsOn: (on: boolean) => void;
-  setDoorOpenAmount: (amount: number) => void;
+  setFrontDoorsOpenAmount: (amount: number) => void;
+  setTailgateOpenAmount: (amount: number) => void;
+  setWheelSteerAmount: (amount: number) => void;
+  setRenderStyle: (style: RenderStyle) => void;
+  setShowDimensions: (visible: boolean) => void;
   setInteriorVisibilityBoost: (boost: number) => void;
   spinWheels: (deltaAngle: number) => void;
   dispose: () => void;
@@ -598,6 +608,29 @@ export function createInnovaModel(
   const innovaBadgeMat = makeDecalMat(textures.innovaBadge);
 
   const liveryMeshes: THREE.Object3D[] = [];
+  const interactiveTargets: THREE.Object3D[] = [];
+  const edgeOverlays: THREE.LineSegments[] = [];
+  const edgeLineMat = trackMat(
+    new THREE.LineBasicMaterial({
+      color: 0x0284c7,
+      transparent: true,
+      opacity: 0.72,
+    }),
+  );
+
+  const markInteractive = (obj: THREE.Object3D, partId: InteractivePartId) => {
+    obj.userData.interactivePart = partId;
+    obj.layers.enable(1);
+    interactiveTargets.push(obj);
+  };
+
+  const attachWireOverlay = (mesh: THREE.Mesh, thresholdAngle = 22) => {
+    const edges = trackGeo(new THREE.EdgesGeometry(mesh.geometry, thresholdAngle));
+    const line = new THREE.LineSegments(edges, edgeLineMat);
+    line.visible = false;
+    mesh.add(line);
+    edgeOverlays.push(line);
+  };
 
   // =========================================================================
   // 1. SCULPTED BODY SHELL (Fenders, Rear Doors/Quarters, Hood, Roof, Pillars)
@@ -632,6 +665,7 @@ export function createInnovaModel(
     );
     frontFender.castShadow = true;
     frontFender.receiveShadow = true;
+    attachWireOverlay(frontFender);
     bodyGroup.add(frontFender);
 
     // Rear door & rear quarter panel (z = -2.31 .. -0.05) with circular rear wheel arch cutout
@@ -641,6 +675,7 @@ export function createInnovaModel(
     );
     rearSide.castShadow = true;
     rearSide.receiveShadow = true;
+    attachWireOverlay(rearSide);
     bodyGroup.add(rearSide);
 
     // Sculpted wheel arch flare lips
@@ -864,6 +899,7 @@ export function createInnovaModel(
   const hoodMesh = new THREE.Mesh(trackGeo(buildHoodGeometry()), bodyPaintMat);
   hoodMesh.castShadow = true;
   hoodMesh.receiveShadow = true;
+  attachWireOverlay(hoodMesh);
   bodyGroup.add(hoodMesh);
 
   const hoodDecal = new THREE.Mesh(trackGeo(buildHoodDecalGeometryFixed()), wordmarkDecalMat);
@@ -874,6 +910,7 @@ export function createInnovaModel(
   const roofMesh = new THREE.Mesh(trackGeo(buildRoofGeometry()), bodyPaintMat);
   roofMesh.castShadow = true;
   roofMesh.receiveShadow = true;
+  attachWireOverlay(roofMesh);
   bodyGroup.add(roofMesh);
 
   const headlinerMesh = new THREE.Mesh(trackGeo(buildRoofGeometry()), headlinerMat);
@@ -931,6 +968,7 @@ export function createInnovaModel(
   const frontBumperSkin = new THREE.Mesh(trackGeo(buildFrontFasciaSkinGeometry()), bodyPaintMat);
   frontBumperSkin.castShadow = true;
   frontBumperSkin.receiveShadow = true;
+  attachWireOverlay(frontBumperSkin);
   frontFasciaGroup.add(frontBumperSkin);
 
   // Helper sample on exact un-recessed rounded-pointy nose surface
@@ -1025,6 +1063,7 @@ export function createInnovaModel(
       headlampLensMat,
     );
     hlCover.renderOrder = 4;
+    markInteractive(hlCover, 'headlights');
     frontFasciaGroup.add(hlCover);
 
     // Dual circular projector lenses aligned strictly along local curved nose normal
@@ -1170,6 +1209,8 @@ export function createInnovaModel(
     const doorSkin = new THREE.Mesh(doorSkinGeom, bodyPaintDoubleMat);
     doorSkin.castShadow = true;
     doorSkin.receiveShadow = true;
+    attachWireOverlay(doorSkin);
+    markInteractive(doorSkin, 'frontDoors');
     pivot.add(doorSkin);
 
     // Properly tucked interior door trim card (sits safely INSIDE outer skin — ZERO poke-through!)
@@ -1272,6 +1313,7 @@ export function createInnovaModel(
   const rearBumper = new THREE.Mesh(trackGeo(buildRearBumperGeometry()), bodyPaintMat);
   rearBumper.castShadow = true;
   rearBumper.receiveShadow = true;
+  attachWireOverlay(rearBumper);
   bodyGroup.add(rearBumper);
 
   const rearDiffuser = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.42, 0.075, 0.055)), matteBlackPlasticMat);
@@ -1316,6 +1358,8 @@ export function createInnovaModel(
   );
   tailgateLower.castShadow = true;
   tailgateLower.receiveShadow = true;
+  attachWireOverlay(tailgateLower);
+  markInteractive(tailgateLower, 'tailgate');
   tailgatePivot.add(tailgateLower);
 
   const tailgateInner = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.36, 0.42, 0.036)), dashMat);
@@ -1435,12 +1479,13 @@ export function createInnovaModel(
   // =========================================================================
   const sharedTireGeom = trackGeo(buildTireGeometry());
   const wheelSpinGroups: THREE.Group[] = [];
+  const frontSteerPivots: { side: -1 | 1; group: THREE.Group }[] = [];
 
   for (const wc of [
-    { side: 1 as const, z: INNOVA_DIMS.frontAxleZ },
-    { side: -1 as const, z: INNOVA_DIMS.frontAxleZ },
-    { side: 1 as const, z: INNOVA_DIMS.rearAxleZ },
-    { side: -1 as const, z: INNOVA_DIMS.rearAxleZ },
+    { side: 1 as const, z: INNOVA_DIMS.frontAxleZ, isFront: true },
+    { side: -1 as const, z: INNOVA_DIMS.frontAxleZ, isFront: true },
+    { side: 1 as const, z: INNOVA_DIMS.rearAxleZ, isFront: false },
+    { side: -1 as const, z: INNOVA_DIMS.rearAxleZ, isFront: false },
   ]) {
     const wheel = createWheelAssembly(
       wc.side,
@@ -1455,8 +1500,16 @@ export function createInnovaModel(
       },
       trackGeo,
     );
-    wheel.position.set(wc.side * INNOVA_DIMS.trackHalfX, INNOVA_DIMS.wheelRadius, wc.z);
-    root.add(wheel);
+    if (wc.isFront) {
+      const steerPivot = new THREE.Group();
+      steerPivot.position.set(wc.side * INNOVA_DIMS.trackHalfX, INNOVA_DIMS.wheelRadius, wc.z);
+      steerPivot.add(wheel);
+      root.add(steerPivot);
+      frontSteerPivots.push({ side: wc.side, group: steerPivot });
+    } else {
+      wheel.position.set(wc.side * INNOVA_DIMS.trackHalfX, INNOVA_DIMS.wheelRadius, wc.z);
+      root.add(wheel);
+    }
     const spin = wheel.getObjectByName('wheelSpin') as THREE.Group;
     if (spin) wheelSpinGroups.push(spin);
   }
@@ -1662,19 +1715,93 @@ export function createInnovaModel(
     row3Group.add(h);
   }
 
+  // =========================================================================
+  // 7. 3D CAD DIMENSION WITNESS LINES (4,735mm L x 1,830mm W x 1,795mm H, 2,750mm WB)
+  // =========================================================================
+  const dimensionGroup = new THREE.Group();
+  dimensionGroup.name = 'DimensionGuides';
+  dimensionGroup.visible = false;
+  {
+    const dimMat = trackMat(
+      new THREE.LineBasicMaterial({
+        color: 0x0284c7,
+        transparent: true,
+        opacity: 0.82,
+      }),
+    );
+    const pts: number[] = [];
+    const seg = (x1: number, y1: number, z1: number, x2: number, y2: number, z2: number) => {
+      pts.push(x1, y1, z1, x2, y2, z2);
+    };
+    const yFloor = 0.025;
+    const halfLen = 2.36;
+    const halfW = 0.915;
+    const h = 1.795;
+
+    // Overall Length along +X side (+1.28m)
+    seg(1.28, yFloor, -halfLen, 1.28, yFloor, halfLen);
+    seg(1.18, yFloor, -halfLen, 1.34, yFloor, -halfLen);
+    seg(1.18, yFloor, halfLen, 1.34, yFloor, halfLen);
+
+    // Wheelbase along +X side (+1.08m)
+    seg(1.08, yFloor, INNOVA_DIMS.rearAxleZ, 1.08, yFloor, INNOVA_DIMS.frontAxleZ);
+    seg(1.01, yFloor, INNOVA_DIMS.rearAxleZ, 1.13, yFloor, INNOVA_DIMS.rearAxleZ);
+    seg(1.01, yFloor, INNOVA_DIMS.frontAxleZ, 1.13, yFloor, INNOVA_DIMS.frontAxleZ);
+
+    // Overall Width ahead of front bumper (+2.68m Z)
+    seg(-halfW, yFloor, 2.68, halfW, yFloor, 2.68);
+    seg(-halfW, yFloor, 2.58, -halfW, yFloor, 2.74);
+    seg(halfW, yFloor, 2.58, halfW, yFloor, 2.74);
+
+    // Overall Height vertical witness line behind rear corner
+    seg(1.12, 0, -2.38, 1.12, h, -2.38);
+    seg(1.04, 0, -2.38, 1.18, 0, -2.38);
+    seg(1.04, h, -2.38, 1.18, h, -2.38);
+
+    const dimGeom = trackGeo(new THREE.BufferGeometry());
+    dimGeom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    dimensionGroup.add(new THREE.LineSegments(dimGeom, dimMat));
+    root.add(dimensionGroup);
+  }
+
   void isSoftwareGl;
 
   // =========================================================================
   // RUNTIME CONTROLLER API
   // =========================================================================
-  const setPaint = (paintId: PaintId) => {
-    const found = PAINT_FINISHES.find((p) => p.id === paintId) ?? PAINT_FINISHES[0];
-    for (const mat of [bodyPaintMat, bodyPaintDoubleMat]) {
-      mat.color.setHex(found.bodyHex);
-      mat.metalness = found.metalness;
-      mat.roughness = found.roughness;
-      mat.clearcoat = found.clearcoat;
-      mat.clearcoatRoughness = found.clearcoatRoughness;
+  let currentPaintId: PaintId = initialPaint.id;
+  let currentRenderStyle: RenderStyle = 'pbr';
+
+  const applyPaintAndStyle = () => {
+    const found = PAINT_FINISHES.find((p) => p.id === currentPaintId) ?? PAINT_FINISHES[0];
+
+    if (currentRenderStyle === 'clay') {
+      for (const mat of [bodyPaintMat, bodyPaintDoubleMat]) {
+        mat.color.setHex(0xbba897);
+        mat.metalness = 0.03;
+        mat.roughness = 0.62;
+        mat.clearcoat = 0.0;
+        mat.clearcoatRoughness = 0.2;
+      }
+      for (const line of edgeOverlays) line.visible = false;
+    } else if (currentRenderStyle === 'wireframe') {
+      for (const mat of [bodyPaintMat, bodyPaintDoubleMat]) {
+        mat.color.setHex(0x18212d);
+        mat.metalness = 0.2;
+        mat.roughness = 0.48;
+        mat.clearcoat = 0.2;
+        mat.clearcoatRoughness = 0.15;
+      }
+      for (const line of edgeOverlays) line.visible = true;
+    } else {
+      for (const mat of [bodyPaintMat, bodyPaintDoubleMat]) {
+        mat.color.setHex(found.bodyHex);
+        mat.metalness = found.metalness;
+        mat.roughness = found.roughness;
+        mat.clearcoat = found.clearcoat;
+        mat.clearcoatRoughness = found.clearcoatRoughness;
+      }
+      for (const line of edgeOverlays) line.visible = false;
     }
 
     const decalSet = found.decalInk === 'dark' ? textures.liveryDark : textures.liveryLight;
@@ -1686,26 +1813,51 @@ export function createInnovaModel(
     wordmarkDecalMat.needsUpdate = true;
   };
 
+  const setPaint = (paintId: PaintId) => {
+    currentPaintId = paintId;
+    applyPaintAndStyle();
+  };
+
+  const setRenderStyle = (style: RenderStyle) => {
+    currentRenderStyle = style;
+    applyPaintAndStyle();
+  };
+
   const setLiveryVisible = (visible: boolean) => {
     for (const m of liveryMeshes) m.visible = visible;
   };
 
   const setLightsOn = (on: boolean) => {
-    projectorBulbMat.emissiveIntensity = on ? 3.2 : 0.35;
-    drlMat.emissiveIntensity = on ? 2.4 : 0.6;
-    tailRedMat.emissiveIntensity = on ? 2.2 : 0.35;
-    amberSignalMat.emissiveIntensity = on ? 1.1 : 0.16;
-    domeLightMat.emissiveIntensity = on ? 1.8 : 0.45;
-    cabinLight.intensity = on ? 2.2 : 1.2;
+    projectorBulbMat.emissiveIntensity = on ? 3.2 : 0.25;
+    drlMat.emissiveIntensity = on ? 2.4 : 0.35;
+    tailRedMat.emissiveIntensity = on ? 2.2 : 0.25;
+    amberSignalMat.emissiveIntensity = on ? 1.1 : 0.12;
+    domeLightMat.emissiveIntensity = on ? 1.8 : 0.35;
+    cabinLight.intensity = on ? 2.2 : 1.0;
   };
 
-  const setDoorOpenAmount = (amount: number) => {
+  const setFrontDoorsOpenAmount = (amount: number) => {
     const t = Math.max(0, Math.min(1, amount));
     const doorAngle = t * 1.02;
     for (const { side, pivot } of frontDoorPivots) {
       pivot.rotation.y = side === 1 ? -doorAngle : doorAngle;
     }
+  };
+
+  const setTailgateOpenAmount = (amount: number) => {
+    const t = Math.max(0, Math.min(1, amount));
     tailgatePivot.rotation.x = t * 1.05;
+  };
+
+  const setWheelSteerAmount = (amount: number) => {
+    const t = Math.max(0, Math.min(1, amount));
+    for (const { side, group } of frontSteerPivots) {
+      group.rotation.y = (side === 1 ? -0.23 : -0.205) * t;
+    }
+  };
+
+  const setShowDimensions = (visible: boolean) => {
+    dimensionGroup.visible = visible;
   };
 
   const setInteriorVisibilityBoost = (boost: number) => {
@@ -1730,10 +1882,15 @@ export function createInnovaModel(
 
   return {
     root,
+    interactiveTargets,
     setPaint,
     setLiveryVisible,
     setLightsOn,
-    setDoorOpenAmount,
+    setFrontDoorsOpenAmount,
+    setTailgateOpenAmount,
+    setWheelSteerAmount,
+    setRenderStyle,
+    setShowDimensions,
     setInteriorVisibilityBoost,
     spinWheels,
     dispose,

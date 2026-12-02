@@ -11,6 +11,9 @@ export interface InnovaTextureSet {
   brakeRotor: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   floorGradient: THREE.CanvasTexture;
+  floorGridDark: THREE.CanvasTexture;
+  floorGridLight: THREE.CanvasTexture;
+  floorMicroRoughness: THREE.CanvasTexture;
   plateFront: THREE.CanvasTexture;
   plateRear: THREE.CanvasTexture;
   innovaBadge: THREE.CanvasTexture;
@@ -454,6 +457,70 @@ function createFloorGradientTexture(anisotropy: number): THREE.CanvasTexture {
   return configureTexture(canvas, anisotropy, true);
 }
 
+function createFloorGridTexture(
+  variant: 'dark' | 'light',
+  anisotropy: number,
+): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(512, 512);
+
+  if (variant === 'dark') {
+    ctx.fillStyle = '#0f1319';
+    ctx.fillRect(0, 0, 512, 512);
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.024)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const p = i * 128;
+      ctx.beginPath();
+      ctx.moveTo(p, 0);
+      ctx.lineTo(p, 512);
+      ctx.moveTo(0, p);
+      ctx.lineTo(512, p);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(186, 208, 236, 0.085)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(0, 0, 512, 512);
+  } else {
+    ctx.fillStyle = '#f8f9fb';
+    ctx.fillRect(0, 0, 512, 512);
+
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.022)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(0, 0, 512, 512);
+  }
+
+  return configureTexture(canvas, anisotropy, true, [30, 30]);
+}
+
+function createFloorMicroRoughnessTexture(anisotropy: number): THREE.CanvasTexture {
+  const [canvas, ctx] = makeCanvas(256, 256);
+  ctx.fillStyle = '#363636';
+  ctx.fillRect(0, 0, 256, 256);
+
+  let seed = 42421;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 380; i++) {
+    const x = rand() * 256;
+    const y = rand() * 256;
+    const r = 6 + rand() * 24;
+    const v = Math.round(42 + rand() * 28);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(${v}, ${v}, ${v}, 0.25)`);
+    g.addColorStop(1, `rgba(${v}, ${v}, ${v}, 0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  return configureTexture(canvas, anisotropy, false, [16, 16]);
+}
+
 function createLicensePlateTexture(
   anisotropy: number,
   text: string,
@@ -722,6 +789,9 @@ export function createInnovaTextures(
   const brakeRotor = createBrakeRotorTexture(aniso);
   const contactShadow = createContactShadowTexture(aniso);
   const floorGradient = createFloorGradientTexture(aniso);
+  const floorGridDark = createFloorGridTexture('dark', aniso);
+  const floorGridLight = createFloorGridTexture('light', aniso);
+  const floorMicroRoughness = createFloorMicroRoughnessTexture(aniso);
   const plateFront = createLicensePlateTexture(aniso, 'INNOVA', 'AN140 · 2.8 V');
   const plateRear = createLicensePlateTexture(aniso, 'INNOVA', 'PANELCO III');
   const innovaBadge = createInnovaBadgeTexture(aniso);
@@ -751,6 +821,9 @@ export function createInnovaTextures(
     brakeRotor,
     contactShadow,
     floorGradient,
+    floorGridDark,
+    floorGridLight,
+    floorMicroRoughness,
     plateFront,
     plateRear,
     innovaBadge,
@@ -772,6 +845,9 @@ export function createInnovaTextures(
     brakeRotor,
     contactShadow,
     floorGradient,
+    floorGridDark,
+    floorGridLight,
+    floorMicroRoughness,
     plateFront,
     plateRear,
     innovaBadge,

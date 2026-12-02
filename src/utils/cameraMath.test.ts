@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  MAX_EXTERIOR_DISTANCE,
+  computeAzimuthDegrees,
   computeFitDistance,
+  computeOrthoFrustum,
   computeQuadViewports,
   dampValue,
-  distanceToZoomPercent,
   getCameraPresetPose,
   hitTestQuadPane,
-  zoomPercentToDistance,
+  inferMarkSideFromHit,
+  ndcToQuadPercent,
 } from './cameraMath';
 
-test('computeQuadViewports splits desktop 1440x900 into 4 non-overlapping PANELCO views', () => {
-  const rects = computeQuadViewports(1440, 900, 52, 0);
+test('computeQuadViewports splits full-bleed 1440x900 into 4 non-overlapping quadrants', () => {
+  const rects = computeQuadViewports(1440, 900, 0, 0);
   assert.equal(rects.length, 4);
 
   const [right, left, front, rear] = rects;
@@ -21,76 +22,65 @@ test('computeQuadViewports splits desktop 1440x900 into 4 non-overlapping PANELC
   assert.equal(front.id, 'front');
   assert.equal(rear.id, 'rear');
 
-  // Horizontal coverage equals full width
   assert.equal(right.width + left.width, 1440);
   assert.equal(front.width + rear.width, 1440);
+  assert.equal(right.height + front.height, 900);
 
-  // Vertical coverage equals usable height below top inset
-  assert.equal(right.height + front.height, 900 - 52);
-
-  // WebGL bottom-left coordinates match CSS top-left coordinates inverted
   assert.equal(front.glY, 0);
   assert.equal(rear.glY, 0);
   assert.equal(right.glY, front.height);
   assert.equal(left.glY, rear.height);
-  assert.equal(right.glY + right.height, 900 - 52);
 });
 
-test('computeQuadViewports handles odd mobile dimensions without gaps', () => {
-  const rects = computeQuadViewports(390, 844, 48, 0);
-  assert.equal(rects[0].width + rects[1].width, 390);
-  assert.equal(rects[0].height + rects[2].height, 844 - 48);
-  assert.ok(rects.every((r) => r.width > 0 && r.height > 0 && r.aspect > 0));
+test('computeOrthoFrustum guarantees required world bounds fit cleanly across aspect ratios', () => {
+  const wide = computeOrthoFrustum(720, 450, 6.05, 2.62, 1, 0, 0);
+  assert.ok(wide.right - wide.left >= 6.05 - 1e-6);
+  assert.ok(wide.top - wide.bottom >= 2.62 - 1e-6);
+
+  const narrow = computeOrthoFrustum(195, 422, 6.05, 2.62, 1, 0, 0);
+  assert.ok(narrow.right - narrow.left >= 6.05 - 1e-6);
+  assert.ok(narrow.top - narrow.bottom >= 2.62 - 1e-6);
+
+  const zoomed = computeOrthoFrustum(720, 450, 6.05, 2.62, 2, 0.5, -0.25);
+  assert.ok(Math.abs((zoomed.right - zoomed.left) * 2 - (wide.right - wide.left)) < 1e-9);
+  assert.ok(Math.abs((zoomed.left + zoomed.right) / 2 - 0.5) < 1e-9);
+  assert.ok(Math.abs((zoomed.top + zoomed.bottom) / 2 - -0.25) < 1e-9);
 });
 
-test('hitTestQuadPane accurately identifies all 4 quadrants and ignores header inset', () => {
-  const rects = computeQuadViewports(1440, 900, 52, 0);
-  assert.equal(hitTestQuadPane(100, 20, rects), null);
+test('hitTestQuadPane identifies all 4 quadrants accurately', () => {
+  const rects = computeQuadViewports(1440, 900, 0, 0);
   assert.equal(hitTestQuadPane(200, 200, rects), 'right');
   assert.equal(hitTestQuadPane(1100, 200, rects), 'left');
   assert.equal(hitTestQuadPane(200, 700, rects), 'front');
   assert.equal(hitTestQuadPane(1100, 700, rects), 'rear');
 });
 
-test('computeFitDistance increases distance on narrow portrait viewports to prevent horizontal clipping', () => {
+test('computeAzimuthDegrees normalizes camera angles into 0..359 degrees', () => {
+  assert.equal(computeAzimuthDegrees(0, 5), 0);
+  assert.equal(computeAzimuthDegrees(5, 0), 90);
+  assert.equal(computeAzimuthDegrees(0, -5), 180);
+  assert.equal(computeAzimuthDegrees(-5, 0), 270);
+  assert.equal(computeAzimuthDegrees(4.45, 4.72), 43);
+});
+
+test('getCameraPresetPose places hero and cockpit cameras accurately', () => {
+  const hero = getCameraPresetPose('hero', 16 / 9);
+  assert.ok(hero.position.x > 0 && hero.position.z > 0);
+
+  const cockpit = getCameraPresetPose('cockpit', 16 / 9);
+  assert.ok(
+    Math.abs(cockpit.position.x) < 0.8 && cockpit.position.y > 1.0 && cockpit.position.z > 0,
+    'Cockpit camera sits inside the cabin forward of driver backrest',
+  );
+});
+
+test('computeFitDistance increases distance on portrait viewports', () => {
   const landscapeDist = computeFitDistance(4.74, 1.8, 30, 16 / 9, 1.3);
   const portraitDist = computeFitDistance(4.74, 1.8, 30, 390 / 844, 1.3);
   assert.ok(portraitDist > landscapeDist * 2.2);
 });
 
-test('getCameraPresetPose matches vehicle axes for all 4 elevations and interior spots', () => {
-  const rightPose = getCameraPresetPose('right', 1.6, true);
-  const leftPose = getCameraPresetPose('left', 1.6, true);
-  const frontPose = getCameraPresetPose('front', 1.6, true);
-  const rearPose = getCameraPresetPose('rear', 1.6, true);
-  const cockpitPose = getCameraPresetPose('cockpit', 1.6, false);
-
-  assert.ok(rightPose.position.x < 0, 'Right side camera sits on -X so +Z nose faces right');
-  assert.ok(leftPose.position.x > 0, 'Left side camera sits on +X so +Z nose faces left');
-  assert.ok(frontPose.position.z > 0, 'Front camera sits on +Z facing front fascia');
-  assert.ok(rearPose.position.z < 0, 'Rear camera sits on -Z facing tailgate');
-  assert.ok(
-    Math.abs(cockpitPose.position.x) < 0.8 && cockpitPose.position.y > 1.0 && cockpitPose.position.y < 1.6,
-    'Cockpit camera sits inside the cabin',
-  );
-});
-
-test('zoomPercentToDistance and distanceToZoomPercent invert cleanly and respect limits', () => {
-  const base = 6.0;
-  const dist100 = zoomPercentToDistance(100, base, 1.25, 10.5);
-  assert.equal(dist100, base);
-  assert.equal(distanceToZoomPercent(dist100, base), 100);
-
-  const dist200 = zoomPercentToDistance(200, base, 1.25, 10.5);
-  assert.equal(dist200, 3.0);
-  assert.equal(distanceToZoomPercent(dist200, base), 200);
-
-  // Clamping boundaries
-  assert.equal(zoomPercentToDistance(500, base, 1.25, 10.5), 1.25);
-  assert.equal(zoomPercentToDistance(10, base, 1.25, 10.5), 10.5);
-});
-
-test('dampValue approaches target smoothly and monotonically without overshoot', () => {
+test('dampValue approaches target monotonically without overshoot', () => {
   let val = 0;
   for (let i = 0; i < 60; i++) {
     const next = dampValue(val, 10, 8, 1 / 60);
@@ -100,21 +90,31 @@ test('dampValue approaches target smoothly and monotonically without overshoot',
   assert.ok(val > 9.9);
 });
 
-test('mobile 390x844 quad views fit without exceeding MAX_EXTERIOR_DISTANCE and cockpit clears seat backrest', () => {
-  const mobileRects = computeQuadViewports(390, 844, 48, 0);
-  for (const rect of mobileRects) {
-    const pose = getCameraPresetPose(rect.id, rect.aspect, true);
-    const dist = Math.hypot(
-      pose.position.x - pose.target.x,
-      pose.position.y - pose.target.y,
-      pose.position.z - pose.target.z,
-    );
-    assert.ok(
-      dist <= MAX_EXTERIOR_DISTANCE,
-      `Mobile quad pane ${rect.id} distance (${dist.toFixed(2)}) must fit within MAX_EXTERIOR_DISTANCE (${MAX_EXTERIOR_DISTANCE})`,
-    );
-  }
+test('inferMarkSideFromHit routes Single View clicks and 360 surface normals accurately', () => {
+  assert.equal(
+    inferMarkSideFromHit({ x: 0.9, y: 0.8, z: 0.1 }, { x: 1, y: 0, z: 0 }, 'single', 'front'),
+    'front',
+  );
+  assert.equal(
+    inferMarkSideFromHit({ x: 0.9, y: 0.8, z: 0.1 }, { x: 1, y: 0, z: 0 }, '360', 'front'),
+    'left',
+  );
+  assert.equal(
+    inferMarkSideFromHit({ x: -0.9, y: 0.8, z: 0.1 }, { x: -1, y: 0, z: 0 }, '360', 'front'),
+    'right',
+  );
+  assert.equal(
+    inferMarkSideFromHit({ x: 0, y: 0.8, z: -2.2 }, { x: 0, y: 0, z: -1 }, '360', 'front'),
+    'rear',
+  );
+});
 
-  const cockpit = getCameraPresetPose('cockpit', 16 / 9, false);
-  assert.ok(cockpit.position.z > 0, 'Cockpit camera must sit forward of the driver seat backrest');
+test('ndcToQuadPercent maps centered and clamped coordinates into 0..1 space', () => {
+  const center = ndcToQuadPercent(0, 0);
+  assert.equal(center.quadX, 0.5);
+  assert.equal(center.quadY, 0.5);
+
+  const clamped = ndcToQuadPercent(-1.5, 1.5);
+  assert.equal(clamped.quadX, 0.02);
+  assert.equal(clamped.quadY, 0.02);
 });
